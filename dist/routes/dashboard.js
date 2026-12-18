@@ -13,40 +13,53 @@ router.get('/summary', auth_1.authenticateJWT, (0, auth_1.requireRole)(['ADMIN',
     try {
         // Ensure contracts are normalized before summarizing
         await (0, contractNormalizer_1.normalizeEmployeeContractStatuses)();
-        const today = new Date();
+        const employeesWithContracts = await prisma_1.default.employee.findMany({
+            include: {
+                contracts: {
+                    orderBy: [{ sequence: 'asc' }, { startDate: 'asc' }, { createdAt: 'asc' }],
+                },
+            },
+        });
         // Counts by Employment Type
-        const totalEmployees = await prisma_1.default.employee.count();
-        const pkwtCount = await prisma_1.default.employee.count({ where: { employmentType: 'PKWT' } });
-        const pkwttCount = await prisma_1.default.employee.count({ where: { employmentType: 'PKWTT' } });
-        const magangCount = await prisma_1.default.employee.count({ where: { employmentType: 'MAGANG' } });
-        // Contracts status counts
-        const activeContracts = await prisma_1.default.contract.count({ where: { status: 'AKTIF' } });
-        const expiringContracts = await prisma_1.default.contract.count({ where: { status: 'AKAN_BERAKHIR' } });
-        const expiredContracts = await prisma_1.default.contract.count({ where: { status: 'EXPIRED' } });
-        const extendedContracts = await prisma_1.default.contract.count({ where: { status: 'DIPERPANJANG' } });
-        const resignContracts = await prisma_1.default.contract.count({ where: { status: 'RESIGN' } });
-        // Overdue contracts (status is EXPIRED, excluding permanent PKWTT)
-        const overdueContractsList = await prisma_1.default.contract.findMany({
-            where: {
-                status: 'EXPIRED',
-                contractType: { not: 'PKWTT' },
-            },
-            include: {
-                employee: true,
-            },
-            orderBy: { endDate: 'asc' },
-        });
-        // Upcoming expiring contracts in 30 days (status is AKAN_BERAKHIR, excluding permanent PKWTT)
-        const expiring30DaysList = await prisma_1.default.contract.findMany({
-            where: {
-                status: 'AKAN_BERAKHIR',
-                contractType: { not: 'PKWTT' },
-            },
-            include: {
-                employee: true,
-            },
-            orderBy: { endDate: 'asc' },
-        });
+        const totalEmployees = employeesWithContracts.length;
+        const pkwtCount = employeesWithContracts.filter((e) => e.employmentType === 'PKWT').length;
+        const pkwttCount = employeesWithContracts.filter((e) => e.employmentType === 'PKWTT').length;
+        const magangCount = employeesWithContracts.filter((e) => e.employmentType === 'MAGANG').length;
+        // Evaluate counts and action lists strictly from each employee's latest contract
+        let activeContracts = 0;
+        let expiringContracts = 0;
+        let expiredContracts = 0;
+        let extendedContracts = 0;
+        let resignContracts = 0;
+        const overdueContractsList = [];
+        const expiring30DaysList = [];
+        for (const emp of employeesWithContracts) {
+            if (emp.contracts.length === 0)
+                continue;
+            // Historical contracts (all except the latest) count as extended/historical
+            extendedContracts += emp.contracts.length - 1;
+            const latest = emp.contracts[emp.contracts.length - 1];
+            const isPKWTT = emp.employmentType === 'PKWTT' || latest.contractType === 'PKWTT';
+            if (latest.status === 'AKTIF')
+                activeContracts++;
+            else if (latest.status === 'AKAN_BERAKHIR')
+                expiringContracts++;
+            else if (latest.status === 'EXPIRED')
+                expiredContracts++;
+            else if (latest.status === 'DIPERPANJANG')
+                extendedContracts++;
+            else if (latest.status === 'RESIGN')
+                resignContracts++;
+            const { contracts: _contracts, ...employeeData } = emp;
+            if (!isPKWTT && latest.status === 'EXPIRED') {
+                overdueContractsList.push({ ...latest, employee: employeeData });
+            }
+            else if (!isPKWTT && latest.status === 'AKAN_BERAKHIR') {
+                expiring30DaysList.push({ ...latest, employee: employeeData });
+            }
+        }
+        overdueContractsList.sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime());
+        expiring30DaysList.sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime());
         return res.json({
             employees: {
                 total: totalEmployees,
@@ -77,19 +90,34 @@ router.get('/expiring-contracts', auth_1.authenticateJWT, (0, auth_1.requireRole
     try {
         const days = parseInt(req.query.days) || 30;
         const today = new Date();
+        today.setHours(0, 0, 0, 0);
         const futureDate = new Date(today);
         futureDate.setDate(today.getDate() + days);
-        const contracts = await prisma_1.default.contract.findMany({
+        futureDate.setHours(23, 59, 59, 999);
+        const employeesWithContracts = await prisma_1.default.employee.findMany({
             where: {
-                endDate: { gte: today, lte: futureDate },
-                status: { in: ['AKTIF', 'AKAN_BERAKHIR'] },
-                contractType: { not: 'PKWTT' },
+                employmentType: { not: 'PKWTT' },
             },
             include: {
-                employee: true,
+                contracts: {
+                    orderBy: [{ sequence: 'asc' }, { startDate: 'asc' }, { createdAt: 'asc' }],
+                },
             },
-            orderBy: { endDate: 'asc' },
         });
+        const contracts = [];
+        for (const emp of employeesWithContracts) {
+            if (emp.contracts.length === 0)
+                continue;
+            const latest = emp.contracts[emp.contracts.length - 1];
+            if (latest.contractType !== 'PKWTT' &&
+                (latest.status === 'AKTIF' || latest.status === 'AKAN_BERAKHIR') &&
+                latest.endDate >= today &&
+                latest.endDate <= futureDate) {
+                const { contracts: _contracts, ...employeeData } = emp;
+                contracts.push({ ...latest, employee: employeeData });
+            }
+        }
+        contracts.sort((a, b) => new Date(a.endDate).getTime() - new Date(b.endDate).getTime());
         return res.json({
             days,
             count: contracts.length,
