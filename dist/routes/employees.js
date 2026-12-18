@@ -8,6 +8,7 @@ const prisma_1 = __importDefault(require("../prisma"));
 const auth_1 = require("../middleware/auth");
 const auditLogger_1 = require("../utils/auditLogger");
 const whatsappNotification_1 = require("../services/whatsappNotification");
+const contractNormalizer_1 = require("../services/contractNormalizer");
 const employeeLevel_1 = require("../lib/employeeLevel");
 const router = (0, express_1.Router)();
 // GET /api/employees
@@ -305,7 +306,8 @@ router.delete('/:id', auth_1.authenticateJWT, (0, auth_1.requireRole)(['ADMIN'])
 // POST /api/employees/bulk-import
 router.post('/bulk-import', auth_1.authenticateJWT, (0, auth_1.requireRole)(['ADMIN', 'MANAGEMENT']), async (req, res) => {
     try {
-        const { employees } = req.body;
+        const { employees, importMode } = req.body;
+        const mode = importMode === 'replace' ? 'replace' : 'merge';
         if (!Array.isArray(employees) || employees.length === 0) {
             return res.status(400).json({ error: 'Data karyawan untuk diproses tidak valid.' });
         }
@@ -465,21 +467,98 @@ router.post('/bulk-import', auth_1.authenticateJWT, (0, auth_1.requireRole)(['AD
                 }
             }));
         }
+        const toUtcDayKey = (d) => d.toISOString().slice(0, 10);
+        const buildContractStatusAndNotes = (c, empType, seq, isLatest) => {
+            const isPKWTTContract = c.contractType === 'PKWTT' || empType === 'PKWTT';
+            const diffDays = Math.ceil((c.endDate.getTime() - today.getTime()) / (1000 * 3600 * 24));
+            const isResign = c.statusStr.toLowerCase().includes('resign') ||
+                c.statusStr.toLowerCase().includes('exit') ||
+                c.statusStr.toLowerCase().includes('keluar');
+            let status = 'AKTIF';
+            if (isResign) {
+                status = 'RESIGN';
+            }
+            else if (isLatest) {
+                if (isPKWTTContract) {
+                    status = 'AKTIF';
+                }
+                else if (diffDays <= 0) {
+                    status = 'EXPIRED';
+                }
+                else if (diffDays <= 30) {
+                    status = 'AKAN_BERAKHIR';
+                }
+                else {
+                    status = 'AKTIF';
+                }
+            }
+            const notes = isResign
+                ? `Resign${c.statusStr ? ` - ${c.statusStr}` : ''}`
+                : isPKWTTContract && isLatest
+                    ? (c.statusStr ? c.statusStr : 'Diangkat Tetap (PKWTT)')
+                    : (c.statusStr ? c.statusStr : `Kontrak Ke-${seq}`);
+            return { status, notes, isResign };
+        };
         const validEmpIds = Object.values(employeeRecords);
         if (validEmpIds.length > 0) {
-            // Delete existing contracts for imported employees in a single batch query
-            await prisma_1.default.contract.deleteMany({
-                where: { employeeId: { in: validEmpIds } },
-            });
-            // Prepare all contracts to insert
+            if (mode === 'replace') {
+                // Replace mode: delete existing contracts for imported employees
+                await prisma_1.default.contract.deleteMany({
+                    where: { employeeId: { in: validEmpIds } },
+                });
+            }
+            const existingContractsByEmp = new Map();
+            if (mode === 'merge') {
+                const existingAll = await prisma_1.default.contract.findMany({
+                    where: { employeeId: { in: validEmpIds } },
+                    orderBy: [{ startDate: 'asc' }, { sequence: 'asc' }, { createdAt: 'asc' }],
+                    select: {
+                        id: true,
+                        employeeId: true,
+                        contractNumber: true,
+                        startDate: true,
+                        endDate: true,
+                        sequence: true,
+                        status: true,
+                        notes: true,
+                    },
+                });
+                for (const c of existingAll) {
+                    if (!existingContractsByEmp.has(c.employeeId)) {
+                        existingContractsByEmp.set(c.employeeId, []);
+                    }
+                    existingContractsByEmp.get(c.employeeId).push(c);
+                }
+            }
             const contractsToCreate = [];
+            const contractsToUpdate = [];
+            const employeesToResequence = new Set();
             for (const empData of empDataList) {
                 const empId = employeeRecords[empData.nik];
                 if (!empId)
                     continue;
-                // Auto-create permanent contract if employee is PKWTT and had no contract row specified
-                if (empData.contracts.length === 0 && empData.employmentType === 'PKWTT') {
-                    empData.contracts.push({
+                const existingList = existingContractsByEmp.get(empId) || [];
+                // Deduplicate incoming contracts within the same Excel by startDate|endDate
+                const dedupedMap = new Map();
+                for (const c of empData.contracts) {
+                    const key = `${toUtcDayKey(c.startDate)}|${toUtcDayKey(c.endDate)}`;
+                    const prev = dedupedMap.get(key);
+                    if (!prev) {
+                        dedupedMap.set(key, c);
+                    }
+                    else {
+                        dedupedMap.set(key, {
+                            ...prev,
+                            contractNumber: c.contractNumber || prev.contractNumber,
+                            statusStr: c.statusStr || prev.statusStr,
+                            contractType: c.contractType === 'PKWTT' ? 'PKWTT' : prev.contractType,
+                        });
+                    }
+                }
+                const incomingContracts = Array.from(dedupedMap.values()).sort((a, b) => a.startDate.getTime() - b.startDate.getTime());
+                // Auto-create permanent contract if employee is PKWTT and has no contracts at all
+                if (incomingContracts.length === 0 && existingList.length === 0 && empData.employmentType === 'PKWTT') {
+                    incomingContracts.push({
                         contractNumber: null,
                         startDate: empData.joinDate,
                         endDate: new Date('2099-12-31T00:00:00.000Z'),
@@ -487,41 +566,14 @@ router.post('/bulk-import', auth_1.authenticateJWT, (0, auth_1.requireRole)(['AD
                         contractType: 'PKWTT',
                     });
                 }
-                if (empData.contracts.length > 0) {
-                    empData.contracts.sort((a, b) => a.startDate.getTime() - b.startDate.getTime());
-                    const total = empData.contracts.length;
+                if (incomingContracts.length === 0)
+                    continue;
+                if (mode === 'replace') {
+                    const total = incomingContracts.length;
                     for (let i = 0; i < total; i++) {
-                        const c = empData.contracts[i];
+                        const c = incomingContracts[i];
                         const seq = i + 1;
-                        const isLatest = i === total - 1;
-                        const isPKWTTContract = c.contractType === 'PKWTT' || empData.employmentType === 'PKWTT';
-                        const diffDays = Math.ceil((c.endDate.getTime() - today.getTime()) / (1000 * 3600 * 24));
-                        const isResign = c.statusStr.toLowerCase().includes('resign') ||
-                            c.statusStr.toLowerCase().includes('exit') ||
-                            c.statusStr.toLowerCase().includes('keluar');
-                        let status = 'DIPERPANJANG';
-                        if (isResign) {
-                            status = 'RESIGN';
-                        }
-                        else if (isLatest) {
-                            if (isPKWTTContract) {
-                                status = 'AKTIF';
-                            }
-                            else if (diffDays <= 0) {
-                                status = 'EXPIRED';
-                            }
-                            else if (diffDays <= 30) {
-                                status = 'AKAN_BERAKHIR';
-                            }
-                            else {
-                                status = 'AKTIF';
-                            }
-                        }
-                        const notes = isResign
-                            ? `Resign${c.statusStr ? ` - ${c.statusStr}` : ''}`
-                            : isPKWTTContract && isLatest
-                                ? (c.statusStr ? c.statusStr : 'Diangkat Tetap (PKWTT)')
-                                : (c.statusStr ? c.statusStr : `Kontrak Ke-${seq}`);
+                        const { status, notes } = buildContractStatusAndNotes(c, empData.employmentType, seq, i === total - 1);
                         contractsToCreate.push({
                             employeeId: empId,
                             contractNumber: c.contractNumber,
@@ -535,13 +587,89 @@ router.post('/bulk-import', auth_1.authenticateJWT, (0, auth_1.requireRole)(['AD
                         });
                     }
                 }
+                else {
+                    // Merge mode: update matching periods/contract numbers, append only new periods
+                    let maxSeq = existingList.reduce((m, c) => Math.max(m, c.sequence), 0);
+                    let hasNewOrChanged = false;
+                    for (const c of incomingContracts) {
+                        const cStartKey = toUtcDayKey(c.startDate);
+                        const cEndKey = toUtcDayKey(c.endDate);
+                        const match = existingList.find((ex) => {
+                            const samePeriod = toUtcDayKey(ex.startDate) === cStartKey && toUtcDayKey(ex.endDate) === cEndKey;
+                            const sameNumber = Boolean(c.contractNumber && ex.contractNumber && ex.contractNumber.trim() === c.contractNumber.trim());
+                            return samePeriod || sameNumber;
+                        });
+                        if (match) {
+                            const { status, notes, isResign } = buildContractStatusAndNotes(c, empData.employmentType, match.sequence, true);
+                            contractsToUpdate.push({
+                                id: match.id,
+                                data: {
+                                    ...(c.contractNumber ? { contractNumber: c.contractNumber } : {}),
+                                    contractType: c.contractType,
+                                    startDate: c.startDate,
+                                    endDate: c.endDate,
+                                    ...(isResign ? { status: 'RESIGN' } : { status }),
+                                    ...(c.statusStr ? { notes } : {}),
+                                },
+                            });
+                            hasNewOrChanged = true;
+                        }
+                        else {
+                            maxSeq += 1;
+                            const { status, notes } = buildContractStatusAndNotes(c, empData.employmentType, maxSeq, true);
+                            contractsToCreate.push({
+                                employeeId: empId,
+                                contractNumber: c.contractNumber,
+                                contractType: c.contractType,
+                                sequence: maxSeq,
+                                startDate: c.startDate,
+                                endDate: c.endDate,
+                                status,
+                                notes,
+                                createdById: req.user?.id || null,
+                            });
+                            hasNewOrChanged = true;
+                        }
+                    }
+                    if (hasNewOrChanged) {
+                        employeesToResequence.add(empId);
+                    }
+                }
             }
-            // Batch insert all contracts in chunks of 500
+            // Apply updates in chunks
+            if (contractsToUpdate.length > 0) {
+                for (let i = 0; i < contractsToUpdate.length; i += 50) {
+                    await Promise.all(contractsToUpdate.slice(i, i + 50).map((u) => prisma_1.default.contract.update({ where: { id: u.id }, data: u.data })));
+                }
+            }
+            // Batch insert all new contracts in chunks of 500
             if (contractsToCreate.length > 0) {
                 for (let i = 0; i < contractsToCreate.length; i += 500) {
                     await prisma_1.default.contract.createMany({
                         data: contractsToCreate.slice(i, i + 500),
                     });
+                }
+            }
+            // Chronologically resequence 1..N and normalize statuses for merged employees
+            if (mode === 'merge' && employeesToResequence.size > 0) {
+                const empIdsToFix = Array.from(employeesToResequence);
+                for (let i = 0; i < empIdsToFix.length; i += 50) {
+                    await Promise.all(empIdsToFix.slice(i, i + 50).map(async (empId) => {
+                        const allC = await prisma_1.default.contract.findMany({
+                            where: { employeeId: empId },
+                            orderBy: [{ startDate: 'asc' }, { createdAt: 'asc' }],
+                            select: { id: true, sequence: true },
+                        });
+                        for (let idx = 0; idx < allC.length; idx++) {
+                            if (allC[idx].sequence !== idx + 1) {
+                                await prisma_1.default.contract.update({
+                                    where: { id: allC[idx].id },
+                                    data: { sequence: idx + 1 },
+                                });
+                            }
+                        }
+                        await (0, contractNormalizer_1.normalizeEmployeeContractStatuses)(empId);
+                    }));
                 }
             }
         }

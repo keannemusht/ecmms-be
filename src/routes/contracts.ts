@@ -9,6 +9,55 @@ import { normalizeEmployeeContractStatuses } from '../services/contractNormalize
 
 const router = Router();
 
+function toUtcDayKey(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+
+function formatIdDate(d: Date): string {
+  return d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' });
+}
+
+function validateContractDates(start: Date, end: Date): string | null {
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    return 'Format tanggal mulai atau tanggal berakhir tidak valid.';
+  }
+  if (toUtcDayKey(start) > toUtcDayKey(end)) {
+    return 'Tanggal berakhir tidak boleh lebih awal dari tanggal mulai.';
+  }
+  return null;
+}
+
+async function findConflictingContract(
+  tx: Prisma.TransactionClient | typeof prisma,
+  employeeId: string,
+  start: Date,
+  end: Date,
+  excludeContractId?: string
+): Promise<string | null> {
+  const startKey = toUtcDayKey(start);
+  const endKey = toUtcDayKey(end);
+  const existingContracts = await tx.contract.findMany({
+    where: {
+      employeeId,
+      ...(excludeContractId ? { id: { not: excludeContractId } } : {}),
+    },
+    orderBy: { sequence: 'asc' },
+    select: { id: true, sequence: true, startDate: true, endDate: true },
+  });
+
+  for (const c of existingContracts) {
+    const cStartKey = toUtcDayKey(c.startDate);
+    const cEndKey = toUtcDayKey(c.endDate);
+    if (startKey <= cEndKey && endKey >= cStartKey) {
+      if (startKey === cStartKey && endKey === cEndKey) {
+        return `Kontrak untuk karyawan ini dengan tanggal ${formatIdDate(start)} s/d ${formatIdDate(end)} sudah tercatat (Kontrak Ke-${c.sequence}).`;
+      }
+      return `Periode kontrak ${formatIdDate(start)} s/d ${formatIdDate(end)} tumpang tindih dengan Kontrak Ke-${c.sequence} (${formatIdDate(c.startDate)} s/d ${formatIdDate(c.endDate)}).`;
+    }
+  }
+  return null;
+}
+
 // GET /api/contracts
 router.get('/', authenticateJWT, async (req: AuthRequest, res: Response) => {
   try {
@@ -189,6 +238,11 @@ router.post('/', authenticateJWT, requireRole(['ADMIN', 'MANAGEMENT']), async (r
 
     const start = new Date(startDate);
     const end = new Date(endDate);
+    const dateError = validateContractDates(start, end);
+    if (dateError) {
+      return res.status(400).json({ error: dateError });
+    }
+
     const today = new Date();
 
     let initialStatus: ContractStatus = 'AKTIF';
@@ -204,23 +258,42 @@ router.post('/', authenticateJWT, requireRole(['ADMIN', 'MANAGEMENT']), async (r
       initialStatus = 'AKTIF';
     }
 
-    const contract = await prisma.contract.create({
-      data: {
-        employeeId,
-        contractNumber: cleanContractNumber,
-        contractType,
-        sequence: (await prisma.contract.count({ where: { employeeId } })) + 1,
-        startDate: start,
-        endDate: end,
-        status: initialStatus,
-        notes: notes || null,
-        documentUrl: documentUrl || null,
-        createdById: req.user?.id || null,
-      },
-      include: {
-        employee: true,
-      },
+    const txResult = await prisma.$transaction(async (tx) => {
+      const conflictError = await findConflictingContract(tx, employeeId, start, end);
+      if (conflictError) {
+        return { conflictError };
+      }
+      const agg = await tx.contract.aggregate({
+        where: { employeeId },
+        _max: { sequence: true },
+      });
+      const nextSequence = (agg._max.sequence ?? 0) + 1;
+
+      const created = await tx.contract.create({
+        data: {
+          employeeId,
+          contractNumber: cleanContractNumber,
+          contractType,
+          sequence: nextSequence,
+          startDate: start,
+          endDate: end,
+          status: initialStatus,
+          notes: notes || null,
+          documentUrl: documentUrl || null,
+          createdById: req.user?.id || null,
+        },
+        include: {
+          employee: true,
+        },
+      });
+      return { created };
     });
+
+    if ('conflictError' in txResult) {
+      return res.status(409).json({ error: txResult.conflictError });
+    }
+
+    const contract = txResult.created;
 
     // Normalize contract statuses for this employee so superseded contracts become DIPERPANJANG
     await normalizeEmployeeContractStatuses(employeeId);
@@ -349,6 +422,13 @@ router.post('/:id/extend', authenticateJWT, requireRole(['ADMIN', 'MANAGEMENT'])
       return res.status(400).json({ error: 'Field wajib: Tanggal Mulai Baru, Tanggal Berakhir Baru.' });
     }
 
+    const parsedStart = new Date(newStartDate);
+    const parsedEnd = new Date(newEndDate);
+    const extendDateError = validateContractDates(parsedStart, parsedEnd);
+    if (extendDateError) {
+      return res.status(400).json({ error: extendDateError });
+    }
+
     const effectiveContractNumber = newContractNumber && String(newContractNumber).trim() !== '' ? String(newContractNumber).trim() : null;
 
     if (effectiveContractNumber) {
@@ -358,25 +438,44 @@ router.post('/:id/extend', authenticateJWT, requireRole(['ADMIN', 'MANAGEMENT'])
       }
     }
 
-    await prisma.contract.update({
-      where: { id },
-      data: { status: 'AKTIF' },
+    const extendTx = await prisma.$transaction(async (tx) => {
+      const conflictError = await findConflictingContract(tx, oldContract.employeeId, parsedStart, parsedEnd);
+      if (conflictError) {
+        return { conflictError };
+      }
+      const agg = await tx.contract.aggregate({
+        where: { employeeId: oldContract.employeeId },
+        _max: { sequence: true },
+      });
+      const nextSequence = (agg._max.sequence ?? 0) + 1;
+
+      await tx.contract.update({
+        where: { id },
+        data: { status: 'AKTIF' },
+      });
+
+      const created = await tx.contract.create({
+        data: {
+          employeeId: oldContract.employeeId,
+          contractNumber: effectiveContractNumber,
+          contractType: newContractType || oldContract.contractType,
+          sequence: nextSequence,
+          startDate: parsedStart,
+          endDate: parsedEnd,
+          status: 'AKTIF',
+          notes: notes || (oldContract.contractNumber ? `Perpanjangan dari kontrak ${oldContract.contractNumber}` : 'Perpanjangan kontrak'),
+          createdById: req.user?.id,
+        },
+        include: { employee: true },
+      });
+      return { created };
     });
 
-    const newContract = await prisma.contract.create({
-      data: {
-        employeeId: oldContract.employeeId,
-        contractNumber: effectiveContractNumber,
-        contractType: newContractType || oldContract.contractType,
-        sequence: (await prisma.contract.count({ where: { employeeId: oldContract.employeeId } })) + 1,
-        startDate: new Date(newStartDate),
-        endDate: new Date(newEndDate),
-        status: 'AKTIF',
-        notes: notes || (oldContract.contractNumber ? `Perpanjangan dari kontrak ${oldContract.contractNumber}` : 'Perpanjangan kontrak'),
-        createdById: req.user?.id,
-      },
-      include: { employee: true },
-    });
+    if ('conflictError' in extendTx) {
+      return res.status(409).json({ error: extendTx.conflictError });
+    }
+
+    const newContract = extendTx.created;
 
     // Normalize contract statuses for this employee so superseded contracts become DIPERPANJANG
     await normalizeEmployeeContractStatuses(oldContract.employeeId);
@@ -476,14 +575,26 @@ router.put('/:id', authenticateJWT, requireRole(['ADMIN', 'MANAGEMENT']), async 
       }
     }
 
-    const updated = await prisma.$transaction(async (tx) => {
+    const effectiveStart = startDate ? new Date(startDate) : existing.startDate;
+    const effectiveEnd = endDate ? new Date(endDate) : existing.endDate;
+    const editDateError = validateContractDates(effectiveStart, effectiveEnd);
+    if (editDateError) {
+      return res.status(400).json({ error: editDateError });
+    }
+
+    const updatedTx = await prisma.$transaction(async (tx) => {
+      const conflictError = await findConflictingContract(tx, existing.employeeId, effectiveStart, effectiveEnd, id);
+      if (conflictError) {
+        return { conflictError };
+      }
+
       const updatedContract = await tx.contract.update({
         where: { id },
         data: {
           contractNumber: cleanContractNumber,
           contractType: contractType || existing.contractType,
-          startDate: startDate ? new Date(startDate) : existing.startDate,
-          endDate: endDate ? new Date(endDate) : existing.endDate,
+          startDate: effectiveStart,
+          endDate: effectiveEnd,
           status: status || existing.status,
           notes: notes !== undefined ? notes : existing.notes,
           documentUrl: documentUrl !== undefined ? documentUrl : existing.documentUrl,
@@ -508,8 +619,13 @@ router.put('/:id', authenticateJWT, requireRole(['ADMIN', 'MANAGEMENT']), async 
         }
       }
 
-      return updatedContract;
+      return { updatedContract };
     });
+
+    if ('conflictError' in updatedTx) {
+      return res.status(409).json({ error: updatedTx.conflictError });
+    }
+    const updated = updatedTx.updatedContract;
 
     await prisma.contractHistory.create({
       data: {
