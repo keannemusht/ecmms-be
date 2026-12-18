@@ -9,6 +9,127 @@ import { determineEmployeeLevel } from '../lib/employeeLevel';
 
 const router = Router();
 
+interface ParsedImportContract {
+  contractNumber: string | null;
+  startDate: Date;
+  endDate: Date;
+  statusStr: string;
+  contractType: EmploymentType;
+}
+
+interface ParsedImportEmployee {
+  nik: string;
+  name: string;
+  email: string | null;
+  phone: string | null;
+  department: string;
+  position: string;
+  level: string | null;
+  employmentType: EmploymentType;
+  joinDate: Date;
+  contracts: ParsedImportContract[];
+}
+
+function toUtcDayKey(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+
+function parseBulkImportRows(employees: Array<Record<string, unknown>>) {
+  let failedCount = 0;
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const empMap = new Map<string, ParsedImportEmployee>();
+  const isoPattern = /^\d{4}-\d{2}-\d{2}$/;
+
+  for (const emp of employees) {
+    if (!emp.nik || !emp.name || !emp.department || !emp.position || !emp.employmentType || !emp.joinDate) {
+      failedCount++;
+      errors.push(`Baris dengan NIK ${emp.nik || 'N/A'}: Data tidak lengkap (wajib: NIK, Nama, Departemen, Jabatan, Jenis, Tanggal Join).`);
+      continue;
+    }
+
+    const joinDate = new Date(String(emp.joinDate));
+    if (isNaN(joinDate.getTime()) || !isoPattern.test(String(emp.joinDate))) {
+      failedCount++;
+      errors.push(`Baris dengan NIK ${emp.nik}: JoinDate '${emp.joinDate}' tidak valid. Gunakan format YYYY-MM-DD.`);
+      continue;
+    }
+
+    const nik = String(emp.nik).trim();
+    const cleanEmail = emp.email && String(emp.email).trim() !== '' ? String(emp.email).trim() : null;
+    const cleanPhone = emp.phone && String(emp.phone).trim() !== '' ? String(emp.phone).trim() : null;
+    const department = String(emp.department).trim();
+    const position = String(emp.position).trim();
+    const level = emp.level && String(emp.level).trim() !== '' ? String(emp.level).trim() : determineEmployeeLevel(position);
+
+    const rawType = String(emp.employmentType || '').trim().toUpperCase();
+    const statusStr = String(emp.contractNotes || emp.status || '').trim();
+    const isRowPKWTT = rawType.includes('TETAP') || rawType.includes('PKWTT') ||
+                       statusStr.toLowerCase().includes('pkwtt') ||
+                       statusStr.toLowerCase().includes('tetap');
+    const rowContractType: EmploymentType = isRowPKWTT ? 'PKWTT' : (rawType.includes('MAGANG') ? 'MAGANG' : 'PKWT');
+
+    if (!empMap.has(nik)) {
+      empMap.set(nik, {
+        nik,
+        name: String(emp.name).trim(),
+        email: cleanEmail,
+        phone: cleanPhone,
+        department,
+        position,
+        level,
+        employmentType: rowContractType,
+        joinDate,
+        contracts: [],
+      });
+    }
+
+    const currentEmp = empMap.get(nik)!;
+    if (!currentEmp.email && cleanEmail) currentEmp.email = cleanEmail;
+    if (!currentEmp.phone && cleanPhone) currentEmp.phone = cleanPhone;
+    if (isRowPKWTT) {
+      currentEmp.employmentType = 'PKWTT';
+    }
+
+    const rawContractNo = emp.contractNumber && String(emp.contractNumber).trim() !== '' ? String(emp.contractNumber).trim() : null;
+
+    if (emp.contractStartDate) {
+      const sDate = new Date(String(emp.contractStartDate));
+      if (isNaN(sDate.getTime())) {
+        warnings.push(`NIK ${nik} (${currentEmp.name}): Format Tgl Mulai Kontrak '${emp.contractStartDate}' tidak valid.`);
+      } else {
+        let eDate: Date | null = null;
+        if (emp.contractEndDate) {
+          const parsedEnd = new Date(String(emp.contractEndDate));
+          if (!isNaN(parsedEnd.getTime())) {
+            eDate = parsedEnd;
+          }
+        }
+
+        if (!eDate && isRowPKWTT) {
+          eDate = new Date('2099-12-31T00:00:00.000Z');
+        } else if (!eDate) {
+          eDate = new Date(sDate.getTime() + 365 * 86400000);
+        }
+
+        if (toUtcDayKey(sDate) > toUtcDayKey(eDate)) {
+          warnings.push(`NIK ${nik} (${currentEmp.name}): Tgl Berakhir (${toUtcDayKey(eDate)}) lebih awal dari Tgl Mulai (${toUtcDayKey(sDate)}).`);
+        }
+
+        currentEmp.contracts.push({
+          contractNumber: rawContractNo,
+          startDate: sDate,
+          endDate: eDate,
+          statusStr,
+          contractType: rowContractType,
+        });
+      }
+    }
+  }
+
+  return { empMap, failedCount, errors, warnings };
+}
+
 // GET /api/employees
 router.get('/', authenticateJWT, async (req: AuthRequest, res: Response) => {
   try {
@@ -340,6 +461,185 @@ router.delete('/:id', authenticateJWT, requireRole(['ADMIN']), async (req: AuthR
   }
 });
 
+// POST /api/employees/bulk-import/preview
+router.post('/bulk-import/preview', authenticateJWT, requireRole(['ADMIN', 'MANAGEMENT']), async (req: AuthRequest, res: Response) => {
+  try {
+    const { employees, importMode } = req.body;
+    const mode: 'merge' | 'replace' = importMode === 'replace' ? 'replace' : 'merge';
+
+    if (!Array.isArray(employees) || employees.length === 0) {
+      return res.status(400).json({ error: 'Data karyawan untuk pratinjau tidak valid atau kosong.' });
+    }
+
+    const { empMap, errors, warnings } = parseBulkImportRows(employees);
+    const niks = Array.from(empMap.keys());
+
+    const existingEmps = niks.length > 0
+      ? await prisma.employee.findMany({
+          where: { nik: { in: niks } },
+          select: {
+            id: true,
+            nik: true,
+            name: true,
+            contracts: {
+              orderBy: [{ startDate: 'asc' }, { sequence: 'asc' }],
+              select: { id: true, contractNumber: true, startDate: true, endDate: true, sequence: true },
+            },
+          },
+        })
+      : [];
+
+    const existingByNik = new Map(existingEmps.map((e) => [e.nik, e]));
+
+    let newEmployees = 0;
+    let existingEmployees = 0;
+    let newContracts = 0;
+    let updatedContracts = 0;
+    const previewItems: Array<{
+      nik: string;
+      name: string;
+      department: string;
+      position: string;
+      employmentType: string;
+      joinDate: string;
+      employeeAction: 'CREATE' | 'UPDATE';
+      existingContractsCount: number;
+      contracts: Array<{
+        contractNumber: string | null;
+        startDate: string;
+        endDate: string;
+        contractType: string;
+        action: 'NEW' | 'UPDATE' | 'REPLACE';
+        warning?: string;
+      }>;
+    }> = [];
+
+    for (const empData of empMap.values()) {
+      const existingEmp = existingByNik.get(empData.nik);
+      const existingList = existingEmp?.contracts || [];
+      if (existingEmp) existingEmployees++;
+      else newEmployees++;
+
+      // Deduplicate incoming contracts within Excel
+      const dedupedMap = new Map<string, ParsedImportContract>();
+      for (const c of empData.contracts) {
+        const key = `${toUtcDayKey(c.startDate)}|${toUtcDayKey(c.endDate)}`;
+        const prev = dedupedMap.get(key);
+        if (!prev) {
+          dedupedMap.set(key, c);
+        } else {
+          dedupedMap.set(key, {
+            ...prev,
+            contractNumber: c.contractNumber || prev.contractNumber,
+            statusStr: c.statusStr || prev.statusStr,
+            contractType: c.contractType === 'PKWTT' ? 'PKWTT' : prev.contractType,
+          });
+        }
+      }
+      const incoming = Array.from(dedupedMap.values()).sort((a, b) => a.startDate.getTime() - b.startDate.getTime());
+
+      const previewContracts = incoming.map((c) => {
+        const sKey = toUtcDayKey(c.startDate);
+        const eKey = toUtcDayKey(c.endDate);
+
+        if (mode === 'replace') {
+          newContracts++;
+          return {
+            contractNumber: c.contractNumber,
+            startDate: sKey,
+            endDate: eKey,
+            contractType: c.contractType,
+            action: 'REPLACE' as const,
+          };
+        }
+
+        const match = existingList.find((ex) => {
+          const samePeriod = toUtcDayKey(ex.startDate) === sKey && toUtcDayKey(ex.endDate) === eKey;
+          const sameNumber = Boolean(c.contractNumber && ex.contractNumber && ex.contractNumber.trim() === c.contractNumber.trim());
+          return samePeriod || sameNumber;
+        });
+
+        if (match) {
+          updatedContracts++;
+          return {
+            contractNumber: c.contractNumber || match.contractNumber,
+            startDate: sKey,
+            endDate: eKey,
+            contractType: c.contractType,
+            action: 'UPDATE' as const,
+          };
+        }
+
+        // Check partial overlap warning
+        const partialOverlap = existingList.find((ex) => sKey <= toUtcDayKey(ex.endDate) && eKey >= toUtcDayKey(ex.startDate));
+        const warnMsg = partialOverlap
+          ? `Tumpang tindih dengan Kontrak Ke-${partialOverlap.sequence} (${toUtcDayKey(partialOverlap.startDate)} s/d ${toUtcDayKey(partialOverlap.endDate)})`
+          : undefined;
+        if (warnMsg) {
+          warnings.push(`NIK ${empData.nik} (${empData.name}): ${warnMsg}`);
+        }
+        newContracts++;
+        return {
+          contractNumber: c.contractNumber,
+          startDate: sKey,
+          endDate: eKey,
+          contractType: c.contractType,
+          action: 'NEW' as const,
+          warning: warnMsg,
+        };
+      });
+
+      previewItems.push({
+        nik: empData.nik,
+        name: empData.name,
+        department: empData.department,
+        position: empData.position,
+        employmentType: empData.employmentType,
+        joinDate: toUtcDayKey(empData.joinDate),
+        employeeAction: existingEmp ? 'UPDATE' : 'CREATE',
+        existingContractsCount: existingList.length,
+        contracts: previewContracts,
+      });
+    }
+
+    // Check duplicate names in batch
+    const nameToNiks = new Map<string, string[]>();
+    for (const [nik, data] of empMap.entries()) {
+      const norm = data.name.toLowerCase().replace(/[^\w\s]/gi, '').replace(/\s+/g, ' ').trim();
+      if (!nameToNiks.has(norm)) nameToNiks.set(norm, []);
+      nameToNiks.get(norm)!.push(nik);
+    }
+    let duplicateNameCount = 0;
+    for (const niksForName of nameToNiks.values()) {
+      if (niksForName.length > 1) duplicateNameCount++;
+    }
+    if (duplicateNameCount > 0) {
+      warnings.push(`Terdeteksi ${duplicateNameCount} nama karyawan dengan NIK berbeda di dalam file.`);
+    }
+
+    return res.json({
+      mode,
+      summary: {
+        totalRows: employees.length,
+        totalEmployees: empMap.size,
+        newEmployees,
+        existingEmployees,
+        newContracts,
+        updatedContracts,
+        errorCount: errors.length,
+        warningCount: warnings.length,
+        duplicateNameCount,
+      },
+      errors,
+      warnings,
+      previewItems,
+    });
+  } catch (error) {
+    console.error('Error previewing bulk import:', error);
+    return res.status(500).json({ error: 'Gagal memvalidasi data pratinjau import.' });
+  }
+});
+
 // POST /api/employees/bulk-import
 router.post('/bulk-import', authenticateJWT, requireRole(['ADMIN', 'MANAGEMENT']), async (req: AuthRequest, res: Response) => {
   try {
@@ -351,116 +651,8 @@ router.post('/bulk-import', authenticateJWT, requireRole(['ADMIN', 'MANAGEMENT']
     }
 
     let successCount = 0;
-    let failedCount = 0;
-    const errors: string[] = [];
-
-    // Group incoming rows by NIK so multiple rows for the same employee form contract sequence 1, 2, 3...
-    const empMap = new Map<string, {
-      nik: string;
-      name: string;
-      email: string | null;
-      phone: string | null;
-      department: string;
-      position: string;
-      level?: string | null;
-      employmentType: EmploymentType;
-      joinDate: Date;
-      contracts: Array<{
-        contractNumber: string | null;
-        startDate: Date;
-        endDate: Date;
-        statusStr: string;
-        contractType: EmploymentType;
-      }>;
-    }>();
-
-    const isoPattern = /^\d{4}-\d{2}-\d{2}$/;
-
-    for (const emp of employees) {
-      if (!emp.nik || !emp.name || !emp.department || !emp.position || !emp.employmentType || !emp.joinDate) {
-        failedCount++;
-        errors.push(`Baris dengan NIK ${emp.nik || 'N/A'}: Data tidak lengkap (wajib: NIK, Nama, Departemen, Jabatan, Jenis, Tanggal Join).`);
-        continue;
-      }
-
-      const joinDate = new Date(emp.joinDate);
-      if (isNaN(joinDate.getTime()) || !isoPattern.test(String(emp.joinDate))) {
-        failedCount++;
-        errors.push(`Baris dengan NIK ${emp.nik}: JoinDate '${emp.joinDate}' tidak valid. Gunakan format YYYY-MM-DD.`);
-        continue;
-      }
-
-      const nik = String(emp.nik).trim();
-      const cleanEmail = emp.email && String(emp.email).trim() !== '' ? String(emp.email).trim() : null;
-      const cleanPhone = emp.phone && String(emp.phone).trim() !== '' ? String(emp.phone).trim() : null;
-      const department = String(emp.department).trim();
-      const position = String(emp.position).trim();
-      const level = emp.level && String(emp.level).trim() !== '' ? String(emp.level).trim() : determineEmployeeLevel(position);
-
-      // Check if this row indicates permanent / PKWTT
-      const rawType = String(emp.employmentType || '').trim().toUpperCase();
-      const statusStr = String(emp.contractNotes || emp.status || '').trim();
-      const isRowPKWTT = rawType.includes('TETAP') || rawType.includes('PKWTT') ||
-                         statusStr.toLowerCase().includes('pkwtt') ||
-                         statusStr.toLowerCase().includes('tetap');
-      const rowContractType: EmploymentType = isRowPKWTT ? 'PKWTT' : (rawType.includes('MAGANG') ? 'MAGANG' : 'PKWT');
-
-      if (!empMap.has(nik)) {
-        empMap.set(nik, {
-          nik,
-          name: String(emp.name).trim(),
-          email: cleanEmail,
-          phone: cleanPhone,
-          department,
-          position,
-          level,
-          employmentType: rowContractType,
-          joinDate,
-          contracts: [],
-        });
-      }
-
-      const currentEmp = empMap.get(nik)!;
-      if (!currentEmp.email && cleanEmail) currentEmp.email = cleanEmail;
-      if (!currentEmp.phone && cleanPhone) currentEmp.phone = cleanPhone;
-
-      // If any row for this employee indicates PKWTT, promote employee to PKWTT
-      if (isRowPKWTT) {
-        currentEmp.employmentType = 'PKWTT';
-      }
-
-      const rawContractNo = emp.contractNumber && String(emp.contractNumber).trim() !== '' ? String(emp.contractNumber).trim() : null;
-
-      // Parse contract dates
-      if (emp.contractStartDate) {
-        const sDate = new Date(emp.contractStartDate);
-        if (!isNaN(sDate.getTime())) {
-          let eDate: Date | null = null;
-          if (emp.contractEndDate) {
-            const parsedEnd = new Date(emp.contractEndDate);
-            if (!isNaN(parsedEnd.getTime())) {
-              eDate = parsedEnd;
-            }
-          }
-
-          // For PKWTT (Permanent), end date is not applicable in HR records.
-          // Store far-future date (2099-12-31) so DB integrity is maintained without expiring.
-          if (!eDate && isRowPKWTT) {
-            eDate = new Date('2099-12-31T00:00:00.000Z');
-          } else if (!eDate) {
-            eDate = new Date(sDate.getTime() + 365 * 86400000);
-          }
-
-          currentEmp.contracts.push({
-            contractNumber: rawContractNo,
-            startDate: sDate,
-            endDate: eDate,
-            statusStr,
-            contractType: rowContractType,
-          });
-        }
-      }
-    }
+    const { empMap, failedCount: initialFailedCount, errors } = parseBulkImportRows(employees);
+    let failedCount = initialFailedCount;
 
     // Sync departments in batch
     const uniqueDepts = Array.from(new Set(Array.from(empMap.values()).map((e) => e.department).filter(Boolean)));
@@ -539,8 +731,6 @@ router.post('/bulk-import', authenticateJWT, requireRole(['ADMIN', 'MANAGEMENT']
         })
       );
     }
-
-    const toUtcDayKey = (d: Date) => d.toISOString().slice(0, 10);
 
     const buildContractStatusAndNotes = (
       c: { startDate: Date; endDate: Date; statusStr: string; contractType: EmploymentType },
